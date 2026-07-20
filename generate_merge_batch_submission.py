@@ -102,7 +102,13 @@ def main():
 
             # Check beam flag
             beam_flag = "-b" if info.get("beam_metrics") is not None else ""
-
+            
+            # if info.get("beam_metrics") is not None:
+            #     #for this run only generate the merging for the non-beam runs 
+            #     print("Skipping run", run_no, " Beam metrics available")                
+            #     continue
+            # else:
+            #     print("Re-merge run", run_no)
             
             raw_files_str = " ".join(raw_files)
 
