@@ -7,5 +7,6 @@
 
 echo "Running merge_production..."
 echo "Arguments: $@"
+source /afs/cern.ch/user/l/lcook/analysis_tools/scripts/sourceRoot.sh
 
 /afs/cern.ch/user/l/lcook/analysis_tools/cpp_merger/merge_production "$@"
