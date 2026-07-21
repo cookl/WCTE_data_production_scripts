@@ -20,19 +20,32 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from analysis_tools.production_utils import get_run_info
 
 # ── Configuration & Constants ─────────────────────────────────────────────────
-JSON_PATH   = "/eos/experiment/wcte/configuration/run_info/google_sheet_beam_data.json"
+GOOGLE_SHEET_JSON_PATH   = "/eos/experiment/wcte/configuration/run_info/google_sheet_beam_data.json"
 RAW_DIR     = "/eos/experiment/wcte/data/2025_commissioning/offline_data_vme_match/"
-LOGS_DIRS = [
-    "/afs/cern.ch/user/l/lcook/analysis_tools/scripts/batchScripts/logs_full_pipeline/",
-    "/afs/cern.ch/user/l/lcook/analysis_tools/scripts/batchScripts/logs_pipeline/"
-]
-BEAM_RERUN_LOGS_DIR = "/afs/cern.ch/user/l/lcook/analysis_tools/scripts/batchScripts/logs_beam_rerun/"
-OUTPUT_BASE = "/eos/experiment/wcte/data/2025_commissioning/processed_offline_data/production_v1_0/"
+# Per-step log directories. Each list is searched in order; the newest
+# pipeline_{run_no}.out found across all listed directories is used.
+STEP_LOGS_DIRS = {
+    "wf":        ["/afs/cern.ch/user/l/lcook/analysis_tools/scripts/batchScripts/logs_pipeline/"],
+    "calibrate": ["/afs/cern.ch/user/l/lcook/analysis_tools/scripts/batchScripts/logs_pipeline/"],
+    "dq":        ["/afs/cern.ch/user/l/lcook/analysis_tools/scripts/batchScripts/logs_pipeline/"],
+    "beam":      ["/eos/experiment/wcte/user_data/acraplet/logs_production_v1_1/"],
+    "t5":        ["/eos/experiment/wcte/user_data/acraplet/logs_production_v1_1/"],
+}
+OUTPUT_BASE = "/eos/experiment/wcte/data/2025_commissioning/processed_offline_data/production_v1_1/"
 MIN_RUN     = 1354
 SLOW_CONTROL_SUMMARY = "/eos/experiment/wcte/configuration/slow_control_summary/all_run_list_v7.json"
 TOOLDAQ_CONFIG = "/eos/experiment/wcte/configuration/tooldaq_run_configs/configurations.json"
 
 ACCEPTED_STATUSES = {"complete, good", "complete, errors", "complete"}
+
+production_1_1 = True
+momentum_mean_muon_branch_name = "momentum_mean_muon"
+momentum_mean_pion_branch_name = "momentum_mean_pion"
+momentum_mean_proton_branch_name = "momentum_mean_proton"
+if production_1_1:
+    momentum_mean_muon_branch_name = "momentum_t0t4_at_WCTE_window_mean_muon"
+    momentum_mean_pion_branch_name = "momentum_t0t4_at_WCTE_window_mean_pion"
+    momentum_mean_proton_branch_name = "momentum_t0t4_at_WCTE_window_mean_proton"
 
 # Regex patterns to detect step completions in the log
 STEP_COMPLETE_RE = {
@@ -82,39 +95,48 @@ def output_files_for_stem(stem, run_dir, trigger_type="hw"):
     return {"wf": wf_file, "calibrate": cal_file, "dq": dq_file,
             "beam": beam_file, "t5": t5_file}
 
-def parse_log(log_path):
-    """Parse a pipeline .out log, returning a status dict."""
+def find_latest_log(run_no, dirs):
+    """Return the most-recently-modified pipeline_{run_no}.out across dirs, or None."""
+    candidates = []
+    for d in dirs:
+        candidates.extend(glob.glob(os.path.join(d, f"pipeline_{run_no}.out")))
+    if not candidates:
+        return None
+    return max(candidates, key=os.path.getmtime)
+
+
+def parse_log_for_step(log_path, step):
+    """Parse a dedicated step log and return (step_status, pipeline_complete, pipeline_step_failed)."""
     try:
         text = Path(log_path).read_text(errors="replace")
     except Exception as e:
-        return {"read_error": str(e)}
+        print("Exception reading log file:", e)
+        return "not_run", False, False
 
-    steps = {}
-    for step, complete_re in STEP_COMPLETE_RE.items():
-        completed = bool(complete_re.search(text))
-        errored   = bool(STEP_ERROR_RE[step].search(text))
-        steps[step] = "failed" if errored else ("ok" if completed else "not_run")
+    completed = bool(STEP_COMPLETE_RE[step].search(text))
+    errored   = bool(STEP_ERROR_RE[step].search(text))
 
-    if T5_NO_EXE_RE.search(text):
-        steps["t5"] = "no_exe"
+    if step == "t5" and T5_NO_EXE_RE.search(text):
+        status = "no_exe"
+    else:
+        status = "failed" if errored else ("ok" if completed else "not_run")
 
-    return {
-        "pipeline_complete":    bool(PIPELINE_DONE_RE.search(text)),
-        "pipeline_step_failed": bool(PIPELINE_FAIL_RE.search(text)),
-        "steps":                steps,
-    }
+    return (
+        status,
+        bool(PIPELINE_DONE_RE.search(text)),
+        bool(PIPELINE_FAIL_RE.search(text)),
+    )
 
 # ── Main Generator Logic ──────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(description="Generate Merge Status JSON")
-    parser.add_argument("--logs-dirs", nargs="+", default=LOGS_DIRS, help="Directories to search for pipeline logs")
     parser.add_argument("--output-base", default=OUTPUT_BASE)
     parser.add_argument("--json-output", default="merge_status.json",
                         help="Path to save the JSON status file")
     args = parser.parse_args()
 
-    with open(JSON_PATH) as f:
+    with open(GOOGLE_SHEET_JSON_PATH) as f:
         all_runs = json.load(f)
 
     with open(SLOW_CONTROL_SUMMARY, "r") as f:
@@ -175,37 +197,13 @@ def main():
             input_stems = [f"WCTE_offline_R{run_no}S0_VME_matched"]
             problems.append("missing raw data")
 
-        # 2. Pipeline Logs Check
-        log_matches = []
-        for ldir in args.logs_dirs:
-            matches = glob.glob(os.path.join(ldir, f"pipeline_{run_no}.out"))
-            if matches:
-                log_matches = matches
-                break
-
-        has_log = bool(log_matches)
-        log_info = parse_log(log_matches[0]) if has_log else {}
-
-        # 2b. Beam rerun log override
-        # If a beam-only rerun log exists, use it to determine beam step status
-        # instead of the original pipeline log (where we know beam failed).
-        beam_rerun_log = os.path.join(BEAM_RERUN_LOGS_DIR, f"beam_{run_no}.out")
-        if os.path.exists(beam_rerun_log):
-            rerun_info = parse_log(beam_rerun_log)
-            # Override only the beam step status from the rerun log
-            if "steps" not in log_info:
-                log_info["steps"] = {}
-            log_info["steps"]["beam"] = rerun_info.get("steps", {}).get("beam", "not_run")
-            print(f"  Run {run_no}: using beam rerun log (beam step = {log_info['steps']['beam']})")
-
+        # 2a. Resolve run metadata to determine which steps are expected for this run
         try:
             run_info = get_run_info(run_no)
             trigger_type = run_info["trigger_type"]
             beam_analysis_type = run_info["beam_analysis_type"]
         except ValueError as e:
-            print(f"Warning: {e}")
-            trigger_type = "hw"
-            beam_analysis_type = "normal"
+            raise Exception(e)
 
         if beam_analysis_type in ["normal", "missing_act"]:
             beam_expected = True
@@ -214,41 +212,90 @@ def main():
             beam_expected = False
             beam_skip_reason = beam_analysis_type
 
-        run_dir = os.path.join(args.output_base, str(run_no))
+        # Build the set of steps expected to run for this run.
+        # Only expected steps contribute to pipeline_complete / failed_steps checks.
+        expected_steps = set()
 
-        if not has_log:
-            if os.path.exists(run_dir):
-                if "missing raw data" not in problems:
-                    problems.append("production pipeline still running")
+        if trigger_type=="hw":
+            expected_steps.add("wf")
+        expected_steps.add("calibrate")
+        expected_steps.add("dq")
+
+        if beam_expected:
+            expected_steps.add("beam")
+        expected_steps.add("t5")
+
+        print("Run",run_no_str,"expected steps",expected_steps)
+        # 2b. Pipeline Logs Check — only look up logs for expected steps
+        steps = {}
+        pipeline_complete_flags = []
+        pipeline_fail_flags = []
+        every_log_found = True
+
+        for step in expected_steps:
+            log_path = find_latest_log(run_no, STEP_LOGS_DIRS[step])
+            if log_path:
+                #pc flags the overall pipeline succeeded comment at end of log, pf looks for specific step failure 
+                step_status, pc, pf = parse_log_for_step(log_path, step)
+                steps[step] = step_status
+                pipeline_complete_flags.append(pc)
+                pipeline_fail_flags.append(pf)
             else:
-                if "missing raw data" not in problems:
-                    problems.append("pipeline not run")
-                continue
+                every_log_found = False
+                steps[step] = "not_run"
+
+        # Mark skipped steps explicitly
+        for step in STEP_LOGS_DIRS:
+            if step not in expected_steps:
+                steps[step] = "skipped"
+
+        log_info = {
+            "pipeline_complete":    bool(pipeline_complete_flags) and all(pipeline_complete_flags),
+            "pipeline_step_failed": any(pipeline_fail_flags),
+            "steps":                steps,
+        }
+
+        run_dir = os.path.join(args.output_base, str(run_no))
+        if "steps" not in log_info:
+            print(log_info)
+            print(expected_steps)
+            print(steps)
+
+        if "missing raw data" in problems:
+            #don't ladder problems if we are missing raw data
+            print("Missing raw data",problems)
         else:
-            failed_steps = [name for name, status in log_info.get("steps", {}).items() if status == "failed"]
-            
-            if not beam_expected and "beam" in failed_steps:
-                failed_steps.remove("beam")
+            if not every_log_found:
+                #we are missing a log from one or more steps and can't check everything
+                steps_not_run = []
+                for step in log_info["steps"]:
+                    if log_info["steps"][step] == "not_run":
+                        steps_not_run.append(step)
                 
-            is_failed = False
-            if not log_info.get("pipeline_complete"):
-                is_failed = True
-            elif len(failed_steps) > 0:
-                is_failed = True
-            elif log_info.get("pipeline_step_failed"):
-                if not beam_expected and log_info.get("steps", {}).get("beam") == "failed":
-                    is_failed = False
-                else:
+                print("Missing log for steps",steps_not_run,"for run",run_no)
+                problems.append("production pipeline still running steps: "+str(steps_not_run))
+
+            else:
+                ##every log is found and not missing raw data - check for failed steps
+                ## and add failed steps to the problems list
+                failed_steps = [name for name, status in log_info.get("steps", {}).items() if status == "failed"]
+                if len(failed_steps) > 0:
+                    print("Failed steps for run",run_no_str,":",failed_steps)
+
+                is_failed = False
+                if not log_info.get("pipeline_complete"):
                     is_failed = True
+                elif len(failed_steps) > 0:
+                    is_failed = True
+                    for failed_step in failed_steps:
+                        problems.append(failed_step+" processing failed")
+                elif log_info.get("pipeline_step_failed"):
+                    is_failed = True
+                    problems.append("production pipeline failed")
+                        
+                if is_failed:
+                    failed_production_counter += 1
                     
-            if is_failed:
-                failed_production_counter += 1
-                if "missing raw data" not in problems:
-                    if "beam" in failed_steps:
-                        problems.append("beam processing failed")
-                    else:
-                        problems.append("production pipeline failed")
-                
         # 3. Data Quality & Beam Metrics Extraction using Uproot
         total_triggers = 0
         total_bad_triggers = 0
@@ -318,15 +365,14 @@ def main():
                                         arr = sr_tree[k].array()
                                         if len(arr) > 0:
                                             beam_metrics[k] += int(arr[0])
-
-                                if extracted_p_muon is None and "momentum_mean_muon" in sr_tree.keys():
-                                    arr = sr_tree["momentum_mean_muon"].array()
+                                if extracted_p_muon is None:
+                                    arr = sr_tree[momentum_mean_muon_branch_name].array()
                                     if len(arr) > 0: extracted_p_muon = float(arr[0])
-                                if extracted_p_pion is None and "momentum_mean_pion" in sr_tree.keys():
-                                    arr = sr_tree["momentum_mean_pion"].array()
+                                if extracted_p_pion is None:
+                                    arr = sr_tree[momentum_mean_pion_branch_name].array()
                                     if len(arr) > 0: extracted_p_pion = float(arr[0])
-                                if extracted_p_proton is None and "momentum_mean_proton" in sr_tree.keys():
-                                    arr = sr_tree["momentum_mean_proton"].array()
+                                if extracted_p_proton is None:
+                                    arr = sr_tree[momentum_mean_proton_branch_name].array()
                                     if len(arr) > 0: extracted_p_proton = float(arr[0])
 
                             if "run_info" in bdf:
@@ -348,6 +394,7 @@ def main():
 
         except ImportError:
             print("Warning: uproot not installed, cannot extract ROOT data")
+            raise ImportError("uproot not installed, cannot extract ROOT data")
 
         if beam_metrics["run_momentum"] is not None:
             p_nom = beam_metrics["run_momentum"]
@@ -379,15 +426,15 @@ def main():
                 "n_bad_hits": total_bad_hits,
                 "bad_hit_pct": hit_pct
             }
-            this_event_dq_problem =0
+            this_event_dq_problem =False
             if n_good_pmt_channels is not None and n_good_pmt_channels < 900:
                 problems.append("too few stable pmts")
                 dq_problem_counter+=1
-                this_event_dq_problem=1
+                this_event_dq_problem=True
             
             if trig_pct > 30.0:
                 problems.append("too many bad triggers")
-                if this_event_dq_problem == 0:
+                if this_event_dq_problem == False:
                     dq_problem_counter+=1
             
             
@@ -410,7 +457,7 @@ def main():
             if ("missing raw data" not in problems and 
                 "production pipeline failed" not in problems and 
                 "production pipeline still running" not in problems):
-                problems.append("beam processing failed")
+                problems.append("No Beam Metrics")
 
         if not problems:
             problems.append("none")
